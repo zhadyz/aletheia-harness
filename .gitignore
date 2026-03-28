@@ -1,0 +1,12 @@
+# Aletheia pipeline logs (generated at runtime, project-specific)
+.aletheia/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
