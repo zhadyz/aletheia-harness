@@ -68,37 +68,46 @@ rate limiting middleware, SSE utility, and Prisma schema additions.
 
 ### Step 1: Blind Pre-Analysis (before seeing the code)
 
-"For an SSE streaming endpoint with these requirements, the correct approach is:
+The evaluator subagent receives the spec but has never seen the generator's code or
+reasoning. It reasons about what correct behavior looks like:
 
-1. The route handler must use reply.raw (Node http.ServerResponse) because Fastify's 
-   built-in reply doesn't support streaming. This means headers must be set manually 
-   (Content-Type: text/event-stream, Cache-Control: no-cache, Connection: keep-alive).
+"For an SSE streaming endpoint with these requirements, correct behavior means:
 
-2. Rate limiting with sliding window in Redis requires storing timestamps, not just 
-   counters. A sorted set with ZRANGEBYSCORE is the standard pattern.
+1. A POST to /api/chat/stream with a valid JWT and message body should begin emitting
+   SSE events within 200ms of the Claude API responding. Each chunk should arrive as a
+   properly formatted `data:` event.
 
-3. AbortController integration with the Claude SDK requires passing the signal to the 
-   API call AND listening for the request close event to trigger abort.
+2. Rate limiting: a user who has made N requests in the last M seconds (where N and M
+   depend on their tier) should receive a 429 response BEFORE any streaming begins.
+   Critical: this must be a sliding window, not a fixed window — otherwise 2x burst
+   is possible at window boundaries.
 
-4. Common mistakes on this type of task:
-   - Forgetting to call reply.raw.end() on error paths (connection hangs)
+3. Abort: if the client disconnects mid-stream, the Claude API call must be cancelled
+   (no wasted compute) and no partial message should be persisted to the database.
+
+4. Persistence: only complete assistant responses should be saved. A stream that errors
+   mid-way should not leave a partial message in the database.
+
+5. Common mistakes on this type of task:
+   - Forgetting to close the HTTP response on error paths (connection hangs)
    - Not handling backpressure (client slower than API)
    - Saving messages inside the stream loop instead of after completion
-   - Using reply instead of reply.raw (breaks SSE)
-   - Not cleaning up event listeners on abort
-   
-5. A fundamentally WRONG implementation would use WebSockets, polling, or Fastify's 
-   standard reply object."
+   - Not cleaning up event listeners on abort (memory leak on repeated disconnect)
 
-### Step 2: Evaluation (after seeing the code)
+6. A fundamentally WRONG implementation would use polling, lose messages, or persist
+   partial responses."
 
-"Comparing against independent analysis:
-- ✓ Uses reply.raw correctly with proper SSE headers
-- ✗ Rate limiter uses simple counter in Redis, not sliding window sorted set
-- ✗ AbortController signal passed to Claude API but no cleanup of event listeners 
-    on client disconnect
+### Step 2: Evaluation (after seeing the code — still within the subagent)
+
+"Comparing against my independent behavioral expectations:
+- ✓ SSE events emit correctly with proper Content-Type and formatting
+- ✗ Rate limiter uses simple counter in Redis (INCR/EXPIRE), not sliding window.
+    Tested: 10 requests at window boundary → allowed 20 total. Fails sliding window requirement.
+- ✗ Client disconnect triggers controller.abort() but 'data' event listener on the
+    Claude stream is not removed. Tested: connect/disconnect 50x → listener count grows.
 - ✓ Message saved after stream completion, not during
-- ✗ Missing reply.raw.end() in the rate limit exceeded path"
+- ✗ Rate limit exceeded path writes error SSE event but never calls reply.raw.end().
+    Tested: trigger rate limit → connection hangs indefinitely."
 
 ### Step 3: Criteria Grades
 

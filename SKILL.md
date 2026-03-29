@@ -30,7 +30,18 @@ Parse `$ARGUMENTS` to determine the mode:
 - **`/aletheia architect [description]`** → Architecture proposal with adversarial evaluation
 - **`/aletheia quick [task]`** → Lightweight: skip planner, build → single evaluation pass
 
-**Compute note:** The full pipeline represents ~10-20x the compute cost of a solo agent. Use `quick` for tasks within the model's reliable solo capability. Reserve the full pipeline for complex tasks where subtle bugs from single-pass generation would cost more debugging time than the pipeline costs in compute.
+**Compute note:** The full pipeline uses significantly more messages and context than a solo agent (Anthropic measured ~10-20x on API). On a Claude Code subscription, the constraint is **rate limits** (messages per time window), not dollar cost. The pipeline spawns subagents and runs multiple evaluation passes, each consuming messages. Use `quick` for tasks within the model's reliable solo capability. Reserve the full pipeline for complex tasks where subtle bugs from single-pass generation would cost more debugging time than the pipeline costs in messages.
+
+## Environment: Claude Code on Subscription
+
+This harness is designed for **Claude Code** (CLI/desktop/web) running on an Anthropic subscription, not API calls. Key implications:
+
+- **The evaluator runs as a teammate**, not a regular subagent. Teammates are independent Claude Code sessions spawned via the Agent Teams system (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`). Unlike subagents, teammates load the same project context as a regular session — including MCP servers, CLAUDE.md, and skills.
+- **Teammates CAN access MCP tools** like `claude-in-chrome` for live browser testing. However, there is a **known Windows bug** (anthropics/claude-code#30499) where team members cannot access chrome MCP tools. On Windows, the main agent collects browser evidence and the teammate evaluates it from files. On macOS/Linux, the teammate can use chrome directly.
+- **Regular subagents** (spawned via the `Agent` tool without teams) have access to Bash, Read, Write, Edit, Glob, Grep — but NOT MCP tools. Use these for focused subtasks within a phase, not for the evaluator.
+- **Context compaction** is handled automatically by Claude Code. Manual context resets are rarely needed.
+- **Teammate communication** uses the mailbox system (SendMessage) and shared files in `.aletheia/`. The evaluator teammate writes its verdict to `.aletheia/evaluation.md` and sends a summary back via mailbox.
+- **File paths** for the evaluator prompt and few-shot examples: the skill files live at `~/.claude/skills/aletheia/` (global install) or `.claude/skills/aletheia/` (project install). Read `evaluator.md` and inline its content into the teammate's task prompt.
 
 ---
 
@@ -60,8 +71,27 @@ Parse `$ARGUMENTS` to determine the mode:
 **Instructions:**
 1. If a spec exists (from Planner), build against it feature by feature
 2. If in `quick` mode, build directly from the task description
-3. If in `review` mode, read the existing code and produce an improved version
-4. If in `architect` mode, produce a detailed architecture proposal
+3. If in `review` mode, see **Review Mode** below
+4. If in `architect` mode, see **Architect Mode** below
+
+### Review Mode (`/aletheia review [path]`)
+
+Skip the Planner. The "generator" phase is replaced by reading and understanding the existing code:
+1. Read the target files thoroughly. Understand the intent, not just the syntax.
+2. Identify what the code is TRYING to do — this becomes the implicit spec for evaluation.
+3. Proceed directly to Phase 3 (Evaluator). The evaluator's blind pre-analysis receives the inferred spec, not the code itself.
+4. If the evaluator returns FIXABLE, produce targeted fixes. If WRONG, explain the architectural problems and propose an alternative approach.
+
+### Architect Mode (`/aletheia architect [description]`)
+
+The Planner runs normally. The "generator" produces a detailed architecture proposal instead of code:
+1. System component diagram with responsibilities and interfaces
+2. Data model (entities, relationships, access patterns)
+3. Key technical decisions with tradeoffs documented
+4. Integration points and failure modes
+5. Proceed to Phase 3 (Evaluator), which evaluates the architecture for soundness, completeness, and feasibility rather than running code.
+
+### Standard and Quick Modes
 
 **During generation:**
 - Think step by step before writing code
@@ -69,6 +99,13 @@ Parse `$ARGUMENTS` to determine the mode:
 - Follow established patterns in the existing codebase
 - Do NOT stub or placeholder anything — complete implementations only
 - After completing, do a quick self-check, but understand that the Evaluator will provide the real assessment
+
+**Quality targets (from the evaluation criteria — knowing these improves first-pass quality):**
+- **Correctness:** All code paths must produce correct output for normal and edge-case inputs
+- **Completeness:** Every requirement in the spec must be addressed. No TODOs, no placeholders, no "exercise left to the reader"
+- **Security:** Validate inputs, prevent injection, protect auth boundaries, don't hardcode secrets
+- **Resilience:** Handle expected failure modes — timeouts, missing data, malformed input, dependency failures
+- **Code Quality:** Readable, maintainable, consistent with framework conventions
 
 ---
 
@@ -78,11 +115,71 @@ Parse `$ARGUMENTS` to determine the mode:
 
 **Source:** This combines Aletheia's independent reasoning technique with Anthropic's criteria-based grading and live testing.
 
+### Architecture: Main Agent (Team Lead) + Evaluator Teammate
+
+The evaluator is a **teammate** — an independent Claude Code session with its own context window. It has never seen the generator's reasoning, achieving true CoT decoupling as Aletheia intended.
+
+**Why teammates, not subagents:** Teammates load the full project context including MCP servers. This means the evaluator can (on macOS/Linux) use claude-in-chrome directly for live browser testing. Subagents cannot access MCP tools at all.
+
+**Windows limitation:** Due to a known bug (anthropics/claude-code#30499), teammates on Windows cannot access claude-in-chrome. On Windows, the main agent collects browser evidence before spawning the evaluator. On macOS/Linux, the evaluator teammate handles browser testing directly (skip Step 2a).
+
+### Step 2a: Browser Evidence Collection (main agent — Windows only, frontend tasks only)
+
+**Skip this step entirely if:**
+- The task is not frontend/UI work, OR
+- You are on macOS/Linux (the evaluator teammate will use chrome directly)
+
+On Windows, for tasks that produce a UI or web interface, the main agent collects raw browser evidence before spawning the evaluator. The main agent acts as a **test runner**, not an evaluator — it captures evidence without making quality judgments.
+
+1. Start the dev server (Bash)
+2. Use claude-in-chrome to:
+   - Call `tabs_context_mcp` to check existing browser state
+   - Create a new tab and navigate to the running app
+   - Take screenshots of key pages/states, save to `.aletheia/screenshots/`
+   - Read console messages for errors/warnings
+   - Read network requests for failed API calls
+   - Test core interactions: fill forms, click buttons, navigate between pages
+   - Record the results of each interaction factually
+3. Write a factual test report to `.aletheia/browser-evidence.md`:
+   - Screenshots taken and what they show (not whether it's "good")
+   - Console errors/warnings (verbatim)
+   - Network failures (verbatim)
+   - Interaction results: "clicked Submit → page navigated to /dashboard" (not "Submit works well")
+   - Any elements that failed to render or respond
+
+**Important:** This report must be **observational, not evaluative**. The main agent generated this code and is biased toward it. Record what happened, not whether it's correct. The teammate will judge.
+
+### Spawning the Evaluator Teammate
+
+**Spawn the evaluator as a named teammate using the Agent tool with `team_name`:**
+
+```
+Agent tool parameters:
+  name: "aletheia-evaluator"
+  team_name: "aletheia"
+  prompt: [evaluator task — see below]
+```
+
+The teammate's task prompt should include:
+- The task spec or task description
+- The file paths of generated code to read
+- The full evaluator prompt and few-shot examples (read from `evaluator.md` and inlined — the teammate may not find skill files automatically)
+- If Windows + frontend: the path to `.aletheia/browser-evidence.md` and `.aletheia/screenshots/`
+- If macOS/Linux + frontend: instructions to start the dev server and use claude-in-chrome for live browser testing
+- Explicit instruction: "You are an independent evaluator. You have NOT seen the generator's reasoning. Write your evaluation to `.aletheia/evaluation.md`."
+- It does NOT receive the generator's conversation history
+
+**Teammate tools available:** Bash, Read, Write, Edit, Glob, Grep, AND MCP tools (claude-in-chrome on macOS/Linux). On Windows, MCP tools are unavailable to teammates due to the known bug.
+
+**After the teammate completes:** Read `.aletheia/evaluation.md` for the verdict and proceed to Phase 4 (revision) or stop (WRONG/CORRECT).
+
+The teammate performs the following steps:
+
 ### Step 1: Blind Pre-Analysis (this harness's extension of Aletheia's decoupling principle)
 
-Aletheia decoupled the verifier from the generator's thinking tokens, so the verifier evaluates the solution without being anchored by the generator's reasoning chain. This harness extends that principle further: the evaluator reasons about the correct approach *before seeing the candidate code at all*, preventing anchoring on both the reasoning chain and the solution itself.
+**Before reading any generated code**, the evaluator independently reasons about the task. The pre-analysis focuses on **testable behavioral expectations** — what the code should DO and what properties it should HAVE — not on implementation structure (which could penalize valid alternative approaches).
 
-**Before looking at the generated code**, spawn a subagent using the Agent tool with the following instruction:
+The blind pre-analysis prompt:
 
 ```
 You are an independent code evaluator. You have NOT seen the implementation.
@@ -90,25 +187,32 @@ You are an independent code evaluator. You have NOT seen the implementation.
 Given this task specification:
 [INSERT SPEC OR TASK DESCRIPTION]
 
-Independently reason about:
-1. What is the correct approach to this problem?
-2. What are the critical edge cases that MUST be handled?
-3. What security concerns apply?
-4. What are common mistakes engineers make on this type of task?
-5. What should the code structure look like?
-6. What would make this implementation WRONG vs merely imperfect?
+Before you look at any code, independently reason about:
+1. What observable behaviors should a correct solution exhibit?
+2. What inputs should produce what outputs? List specific test cases.
+3. What are the critical edge cases that MUST be handled? (empty input, concurrent access, auth boundaries, resource exhaustion)
+4. What security properties must hold? (no injection, no auth bypass, no data leaks)
+5. What are common mistakes engineers make on this type of task?
+6. What would make an implementation fundamentally WRONG (not just imperfect)?
 
-Write your independent analysis. Be specific and technical.
+Focus on WHAT the code should do, not HOW it should be structured.
+A valid solution may use any architecture, pattern, or style — judge by behavior, not by structure.
+
+Write your independent analysis. Be specific and testable.
 ```
 
-### Step 2: Concrete Testing (from Anthropic's Harness Research)
+### Step 2b: Concrete Testing (evaluator teammate)
 
-After independent analysis, the evaluator examines the actual implementation:
+After independent analysis, the evaluator reads and tests the actual implementation:
 
-1. **Run the code.** Execute tests, type checks, linting. If it's a server, start it and test endpoints. If it's a frontend, render it and verify behavior.
-2. **Check every requirement** against the spec or task description
-3. **Probe edge cases** identified in the independent analysis
-4. **Look for stubs.** Anthropic found that generators frequently stub features without completing them. Any `TODO`, `// placeholder`, `throw new Error('not implemented')`, or empty function body is a FAIL.
+1. **Read the code** from the file paths provided
+2. **Run non-browser tests** using Bash: execute test suites, type checks, linting. If it's a server, start it and test endpoints with curl. If it's a CLI tool, run it with test inputs.
+3. **Browser testing (two paths):**
+   - **macOS/Linux (teammate has chrome):** Start the dev server, use claude-in-chrome to navigate the app, take screenshots, read console/network errors, interact with the UI. Test against the behavioral expectations from Step 1.
+   - **Windows (teammate lacks chrome):** Read `.aletheia/browser-evidence.md` and screenshots collected by the main agent. Compare what the browser showed against the behavioral expectations from Step 1. Look for: visual rendering issues, console errors, failed network requests, broken interactions.
+4. **Check every requirement** against the spec or task description
+5. **Probe edge cases** identified in the independent analysis with actual test inputs via Bash
+6. **Look for stubs.** Anthropic found that generators frequently stub features without completing them. Any `TODO`, `// placeholder`, `throw new Error('not implemented')`, or empty function body is a FAIL.
 
 ### Step 3: Criteria Grading (from Anthropic's Harness Research)
 
@@ -121,7 +225,7 @@ Grade the implementation against these criteria. Each gets a score of PASS / MAR
 | **Security** | Must PASS | Input validation, auth, data protection, injection prevention |
 | **Resilience** | Should PASS | Error handling, edge cases, graceful degradation |
 | **Code Quality** | Should PASS | Readable, maintainable, follows framework conventions |
-| **Design** | If frontend | Coherent visual identity, not generic AI patterns |
+| **Design** | If frontend | Coherent visual identity, not generic AI patterns. Judge from screenshots if available. |
 
 ### Step 4: Verdict (from DeepMind's Aletheia)
 
@@ -133,13 +237,13 @@ Based on the evaluation, return exactly one verdict:
   - Location: specific file, function, or line
   - Problem: what's wrong
   - Direction: how to fix it
-- **WRONG** — Fundamentally flawed approach. Needs complete rethink. Explain why.
+- **WRONG** — Fundamentally flawed approach. Needs complete rethink. Explain what's wrong at the architectural level.
 
-Write the full evaluation to `.aletheia/evaluation.md`.
+The teammate writes the full evaluation to `.aletheia/evaluation.md`.
 
 ---
 
-## PHASE 4: REVISION (if verdict is FIXABLE or WRONG)
+## PHASE 4: REVISION (if verdict is FIXABLE)
 
 **Source:** Aletheia's revision loop. The revision is targeted, not a restart.
 
@@ -149,9 +253,42 @@ Write the full evaluation to `.aletheia/evaluation.md`.
 4. Preserve what was correct in the original implementation
 5. After revision, return to **PHASE 3: EVALUATOR** for re-evaluation
 
-**Maximum iterations:** 3. If still not CORRECT after 3 revision cycles, present the best version to the user with a summary of remaining issues and let them decide how to proceed.
+**Maximum iterations:** 3. If still not CORRECT after 3 revision cycles, trigger **abstention** (see below).
 
 **Attribution note:** Published Aletheia artifacts demonstrate at most one revision pass. The 3-iteration maximum is this harness's own design parameter. Adjust based on task complexity and compute budget.
+
+---
+
+## WRONG VERDICT: STOP, DON'T REVISE
+
+**Source:** Aletheia's WRONG verdict is terminal. From the paper: a WRONG solution is "fundamentally flawed, relies on invalid logic, or cannot be salvaged without complete rewrite." The system details the fatal flaws and stops. It does not attempt revision.
+
+**Why this matters:** Attempting to revise a fundamentally wrong approach wastes compute and often produces something worse than starting over. If the architecture is wrong, patching individual functions won't help.
+
+**When the evaluator returns WRONG:**
+1. Present the evaluator's architectural critique to the user
+2. Explain what was fundamentally flawed and why revision won't help
+3. Ask the user how to proceed: restart with a different approach, narrow the scope, or abandon
+4. Do NOT silently retry or attempt to patch the implementation
+
+---
+
+## ABSTENTION
+
+**Source:** A key Aletheia feature. The system outputs "No solution found" when it can't solve a problem. This is what gave Aletheia >82% conditional accuracy — it knows when it doesn't know.
+
+**Abstention triggers:**
+- WRONG verdict from the evaluator (architectural failure)
+- FIXABLE verdict persists after 3 revision cycles (convergence failure)
+- Generator cannot produce a working implementation for the spec (capability limit)
+
+**When abstaining:**
+1. Write a summary to `.aletheia/evaluation.md` explaining what was attempted and why it failed
+2. Tell the user honestly: "This pipeline could not produce a correct solution for this task."
+3. Provide the evaluator's analysis of what went wrong — this is still valuable even without a working solution
+4. Suggest alternatives: simplify the task, break it into smaller pieces, or try a different approach
+
+**Delivering broken code with confidence is worse than delivering no code with an explanation.** The value of abstention is that when the pipeline DOES deliver code, you can trust it more.
 
 ---
 
@@ -162,9 +299,12 @@ Create an `.aletheia/` directory in the project root. Log each phase:
 ```
 .aletheia/
 ├── spec.md              # Planner output (if used)
-├── evaluation.md        # Latest evaluator output
+├── evaluation.json      # Latest evaluator output (structured)
+├── evaluation.md        # Latest evaluator output (human-readable)
 └── log.md               # Timestamped pipeline trace
 ```
+
+**Why both JSON and markdown for evaluation?** Anthropic's "Effective harnesses" research found that models are less likely to inappropriately modify JSON files. The structured `evaluation.json` contains the criteria grades, verdict, and issue list in a machine-readable format. The markdown version is the full narrative for human reading. If only one is practical, prefer the markdown — the structured format is a robustness improvement, not a requirement.
 
 The log should record:
 - Which phases ran and in what order
@@ -178,24 +318,25 @@ This follows both teams' emphasis on transparency. From Aletheia: all prompts an
 
 ## CONTEXT MANAGEMENT
 
-Anthropic found that Claude exhibits "context anxiety" — premature wrap-up behavior as the context window fills. For long pipeline runs:
+Anthropic identified "context anxiety" — premature wrap-up behavior as the context window fills. Their V1 harness used context resets between phases. However, **their V2 harness (Opus 4.6) dropped context resets entirely**: "Opus 4.5 largely removed that behavior on its own, so I was able to drop context resets from this harness entirely."
 
-1. **Monitor context usage** during pipeline execution
-2. **When approaching context limits** (~80% capacity), perform a context reset:
-   - Write current state to `.aletheia/handoff.md`: current phase, what was completed, outstanding issues, what remains
-   - Inform the user that a context reset is needed
-   - On resumption, read `.aletheia/handoff.md` and continue from where the pipeline left off
-3. **Prefer context resets over compaction.** Anthropic found that clearing context with structured handoffs produces better results than summarizing earlier content in place.
+**Default behavior:** Trust the model's native coherence and automatic compaction. Do not proactively reset context.
 
-This prevents degraded output quality in later pipeline phases, which is critical for the Evaluator — the phase where quality matters most.
+**Fallback (if coherence degrades on very long runs):**
+1. Write current state to `.aletheia/handoff.md`: current phase, what was completed, outstanding issues, what remains
+2. Inform the user that a context reset is needed
+3. On resumption, read `.aletheia/handoff.md` and continue from where the pipeline left off
+4. Prefer context resets over compaction — a clean slate is better than a lossy summary
+
+**Note:** Using a teammate for the evaluator (Phase 3) provides a natural context boundary — the teammate is an independent session that starts fresh. This is where quality matters most. This architectural choice reduces the need for manual context resets.
 
 ---
 
 ## IMPORTANT REMINDERS
 
-1. **The evaluator MUST perform blind pre-analysis before seeing the code.** This is this harness's strongest anti-anchoring technique, extending Aletheia's chain-of-thought decoupling into full pre-evaluation reasoning. Without it, the evaluator anchors on the generator's approach.
+1. **The ENTIRE evaluator runs as a teammate.** Not just the pre-analysis — all four steps (blind pre-analysis, testing, grading, verdict). The teammate is an independent Claude Code session that has never seen the generator's conversation context. On macOS/Linux it can also use claude-in-chrome for live browser testing. This is what makes CoT decoupling real, not theatrical.
 
-2. **Use the Agent tool for the evaluator.** Spawn a subagent. This keeps evaluation cognitively separate from generation, which is the entire point.
+2. **Blind pre-analysis focuses on behavior, not structure.** "What should the code DO?" not "What should the code look like?" A valid solution may use any architecture. Judge by observable behavior and testable properties.
 
 3. **Grade against criteria, not vibes.** "Is this good?" is unanswerable. "Does this handle auth token expiry?" is testable.
 
@@ -203,6 +344,8 @@ This prevents degraded output quality in later pipeline phases, which is critica
 
 5. **FIXABLE means fix, not restart.** Preserve what works. Target what doesn't.
 
-6. **Know when to skip phases.** Simple tasks don't need the full pipeline. "Every component in a harness encodes an assumption about what the model can't do on its own." (Rajasekaran, 2026)
+6. **WRONG means stop.** Do not attempt to revise a fundamentally flawed approach. Present the analysis, suggest alternatives, and let the user decide. Abstention is a valid outcome.
 
-7. **The evaluator prompt needs ongoing calibration.** Read `.aletheia/evaluation.md` outputs to identify failure patterns. Rajasekaran: "Out of the box, Claude is a poor QA agent." Adjust the evaluator's strictness and focus areas based on observed performance — this is iterative tuning, not one-shot design.
+7. **Know when to skip phases.** Simple tasks don't need the full pipeline. "Every component in a harness encodes an assumption about what the model can't do on its own." (Rajasekaran, 2026)
+
+8. **The evaluator prompt needs ongoing calibration.** Read `.aletheia/evaluation.md` outputs to identify failure patterns. Rajasekaran: "Out of the box, Claude is a poor QA agent." Adjust the evaluator's strictness and focus areas based on observed performance — this is iterative tuning, not one-shot design. See `evaluator.md` for few-shot calibration examples.

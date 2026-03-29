@@ -85,12 +85,18 @@ Both teams found, independently, that separating generation from evaluation is t
 | Structured verdicts (CORRECT / FIXABLE / WRONG) | DeepMind (Aletheia) | Forces clear decisions instead of vague feedback |
 | Planner for spec expansion | Anthropic (V1.5+) | Short prompt becomes a full product spec before any code is written |
 | Criteria-based grading | Anthropic | Concrete, weighted dimensions replace subjective quality judgments |
-| Live application testing | Anthropic | Evaluator runs the code, not just reads it |
+| Live application testing | Anthropic | Evaluator runs the code, not just reads it. Uses claude-in-chrome (teammate on macOS/Linux) or browser evidence files (Windows fallback) |
+| Teammate-based evaluator | **This harness** (Claude Code adaptation) | Evaluator runs as a Claude Code teammate with its own session, MCP access, and full context isolation |
 | Sprint contracts | Anthropic (V1.5 only; dropped in V2) | Historical. Replaced by single-pass evaluation. |
+| WRONG is terminal | DeepMind (Aletheia) | WRONG stops the pipeline; no revision attempted on fundamentally flawed approaches |
+| Abstention | DeepMind (Aletheia) | Pipeline can output "no correct solution found" rather than delivering broken code |
 | Revision with specific feedback | DeepMind (Aletheia) | FIXABLE verdict triggers targeted fixes, not restarts |
+| Few-shot evaluator calibration | Anthropic | Concrete scoring examples anchor the evaluator's judgment thresholds |
 | Logging | Both | Full pipeline trace preserved for tuning |
 
 The novel piece is **blind pre-analysis**. Aletheia hides the generator's reasoning from the verifier. Anthropic doesn't decouple them at all. This harness hides the *entire solution* from the evaluator until it's formed its own expectations about what correct looks like. It's a stronger form of the same principle Aletheia identified: if you want honest evaluation, limit what the evaluator can anchor on.
+
+The entire evaluation runs as a **teammate** — an independent Claude Code session that has never seen the generator's conversation context. Teammates (unlike regular subagents) load the full project context including MCP servers, so the evaluator can use `claude-in-chrome` for live browser testing on macOS/Linux. On Windows, a known bug (anthropics/claude-code#30499) prevents teammates from accessing chrome MCP tools; the main agent collects browser evidence and the teammate evaluates from files. The pre-analysis focuses on **testable behavioral expectations** — what the code should do, not how it should be structured — to avoid penalizing valid alternative approaches.
 
 The full evaluator sequence: blind pre-analysis → run and test the code → grade against criteria → structured verdict.
 
@@ -119,8 +125,8 @@ The full evaluator sequence: blind pre-analysis → run and test the code → gr
               │     ┌──────┴──────┐
               │     │             │
               │  FIXABLE       CORRECT ───▶ DONE
-              │  or WRONG
               │     │
+              │     │         WRONG ────▶ STOP (explain to user)
               └─────┘
 ```
 
@@ -137,10 +143,13 @@ The full evaluator sequence: blind pre-analysis → run and test the code → gr
 - On revision: fixes specific issues from evaluator feedback without touching what already works
 
 **Evaluator** (synthesis of both teams + this harness's blind pre-analysis)
-- **Step 1, Blind Pre-Analysis:** Before looking at any code, reason about what the correct implementation should look like. What's the right approach? What are the edge cases? What mistakes are common for this kind of task? This is the harness's own technique, extending Aletheia's decoupling principle.
-- **Step 2, Concrete Testing:** Run it. Execute tests, check types, lint. If it's a server, hit the endpoints. If it's a frontend, interact with it.
-- **Step 3, Criteria Grading:** Score against weighted dimensions (see below).
-- **Step 4, Verdict:** CORRECT, FIXABLE, or WRONG. If FIXABLE, each issue gets a severity, a location, and a fix direction.
+
+The entire evaluation runs as a **teammate** — an independent Claude Code session, completely decoupled from the generator's context. Teammates have access to MCP tools (including claude-in-chrome for live browser testing on macOS/Linux).
+
+- **Step 1, Blind Pre-Analysis:** Before looking at any code, reason about what correct *behavior* looks like. What should the code do? What edge cases must it handle? What would be fundamentally wrong? Focuses on testable expectations, not implementation preferences.
+- **Step 2, Concrete Testing:** Run it. Execute tests, check types, lint. If it's a server, hit the endpoints. If it's a frontend, use chrome to interact with it (or read browser evidence from the main agent on Windows).
+- **Step 3, Criteria Grading:** Score against weighted dimensions, calibrated with few-shot examples (see below).
+- **Step 4, Verdict:** CORRECT, FIXABLE, or WRONG. FIXABLE lists specific issues with severity, location, and fix direction. WRONG is terminal — the pipeline stops and explains the architectural failure rather than attempting revision.
 
 ### Evaluation Criteria
 
@@ -155,7 +164,7 @@ Adapted from Anthropic's framework, extended for general software:
 | **Code Quality** | Medium | Readable, maintainable, follows existing conventions |
 | **Design Quality** | Medium (frontend only) | Coherent visual identity. No purple-gradient-over-white-card AI slop. |
 
-FIXABLE means all Critical criteria pass but there are identifiable issues. WRONG means Critical criteria failed.
+FIXABLE means all Critical criteria pass but there are identifiable issues. WRONG means the approach is fundamentally flawed — the pipeline stops and presents the evaluator's architectural critique rather than attempting revision (matching Aletheia's design where WRONG is terminal). The evaluator is calibrated with few-shot examples showing what each verdict level looks like in practice (see `evaluator.md`).
 
 ---
 
@@ -207,7 +216,7 @@ cp aletheia-harness/planner.md .claude/skills/aletheia/planner.md
 
 **4. Run the code.** Anthropic's evaluator caught critical bugs by clicking through the live application. Static review misses integration issues, broken wiring, and behavior that only shows up at runtime.
 
-**5. Fix, don't restart.** FIXABLE means the approach is sound but there are specific problems. Fix those problems. Only WRONG triggers a rethink. Published Aletheia artifacts show at most one revision pass; the 3-iteration cap here is my own design choice.
+**5. Fix, don't restart. And know when to stop.** FIXABLE means the approach is sound but there are specific problems. Fix those problems. WRONG means the approach is fundamentally flawed — stop, explain, and let the user decide. Published Aletheia artifacts show at most one revision pass; the 3-iteration cap on FIXABLE is my own design choice. If the pipeline can't produce a correct solution, it says so rather than delivering broken code with confidence.
 
 **6. Every harness component is a bet against the model.** "Those assumptions are worth stress testing, both because they may be incorrect, and because they can quickly go stale as models improve." If the model gets good enough to not need a component, drop it.
 
@@ -237,15 +246,16 @@ The full pipeline costs roughly 10-20x what a solo agent costs. Rajasekaran: "Th
 
 ### Evaluator Calibration
 
-The evaluator prompt ships as a starting point. It needs tuning. Rajasekaran was direct about this: "Out of the box, Claude is a poor QA agent." His team went through multiple cycles of reading evaluator logs and adjusting the prompt before the evaluator produced reliable judgments.
+The evaluator prompt ships with **few-shot calibration examples** showing what CORRECT, FIXABLE, and WRONG verdicts look like in practice. Rajasekaran was direct about why this matters: "Out of the box, Claude is a poor QA agent." His team went through multiple cycles of reading evaluator logs and adjusting the prompt before the evaluator produced reliable judgments. The few-shot examples provide scoring anchors that reduce drift.
 
 Watch for these patterns in your `.aletheia/evaluation.md` outputs:
 - **Rubber-stamping:** finds real issues, then approves anyway
 - **Style over substance:** obsesses over naming conventions while missing logic bugs
 - **False strictness:** fails code for criteria that don't apply to the task
 - **Stub blindness:** gives CORRECT to code with TODO comments and empty function bodies
+- **Structure bias:** penalizes valid alternative approaches because they don't match the evaluator's preferred implementation style
 
-Read the evaluator's output after your first few runs. Adjust where it's wrong. This is iterative, not one-shot.
+Read the evaluator's output after your first few runs. Adjust where it's wrong. Replace the shipped few-shot examples with ones from your own domain. This is iterative, not one-shot.
 
 ---
 
@@ -265,9 +275,46 @@ That's a 10-20x multiplier. The tradeoff: the full pipeline is worth it when a s
 
 ## Context Management
 
-On long pipeline runs, Claude can start wrapping up prematurely as the context window fills. Anthropic calls this "context anxiety." Their fix was context resets: clear the window entirely and resume from a structured handoff, rather than trying to summarize earlier content in place.
+Anthropic identified "context anxiety" — models wrapping up prematurely as the context window fills. Their V1 harness used context resets between phases. However, their V2 harness (Opus 4.6) dropped context resets entirely, finding the model sustains coherence natively.
 
-The harness writes state to `.aletheia/` at each phase. If a run approaches context limits, the current phase, outstanding issues, and remaining work are written to `.aletheia/handoff.md`. The pipeline resumes from a fresh context by reading that file.
+The harness defaults to trusting the model's native coherence. Running the evaluator in a separate subagent already provides a natural context boundary at the most quality-sensitive phase. For very long runs where coherence visibly degrades, the harness can write state to `.aletheia/handoff.md` and resume from a fresh context — but this is a fallback, not the default.
+
+---
+
+## Dogfooding: The Harness Evaluated Itself
+
+The first real use of this harness was evaluating the harness itself. `/aletheia review` was run against the project's own SKILL.md, evaluator.md, and planner.md, with all five source articles fetched and analyzed as part of the review.
+
+**What happened:**
+
+1. The pipeline read all project files and fetched the source articles (Aletheia paper, FirstProof companion, Rajasekaran's blog post, "Building Effective Agents," "Effective harnesses for long-running agents").
+
+2. A blind pre-analysis subagent — given only the research summaries, without seeing the harness code — independently reasoned about what an optimal implementation should look like. It identified 9 requirements, 8 common implementation mistakes, and 6 conflicts between the research programs.
+
+3. The evaluator compared the actual implementation against the source articles and the blind analysis. Verdict: **FIXABLE** — 2 critical, 4 major, 2 minor issues.
+
+**Issues found:**
+
+| # | Severity | Issue | Source |
+|---|----------|-------|--------|
+| 1 | Critical | No few-shot calibration examples in the evaluator prompt | Rajasekaran: "I calibrated the evaluator using few-shot examples with detailed score breakdowns" |
+| 2 | Critical | WRONG verdict triggered revision — Aletheia says WRONG is terminal | Aletheia paper: WRONG means "cannot be salvaged without complete rewrite" |
+| 3 | Major | Only blind pre-analysis ran in the subagent; Steps 2-4 ran in the main agent (breaking CoT decoupling) | Aletheia: verifier must be decoupled from generator's context |
+| 4 | Major | Context management implemented V1's resets, but V2 dropped them | Rajasekaran: "I was able to drop context resets from this harness entirely" |
+| 5 | Major | No abstention path — pipeline always delivers something | Aletheia: system outputs "No solution found" when it can't solve a problem |
+| 6 | Major | Pre-analysis prompt asked about code structure, risking false negatives | Blind pre-analysis subagent identified this: "judge by behavior, not structure" |
+| 7 | Minor | All artifacts in markdown; research found JSON more robust | "Effective harnesses": "model is less likely to inappropriately change JSON" |
+| 8 | Minor | Evaluation criteria not shared with the generator phase | Rajasekaran: criteria alone improved first-pass quality before any evaluator feedback |
+
+All 8 issues were fixed in a single revision pass. Additional improvements emerged from the review: the evaluator was migrated from a subagent to a teammate (for MCP access and true context isolation), review and architect modes were fleshed out, and the harness was optimized for Claude Code on subscription rather than API.
+
+**What this demonstrates:**
+
+- The blind pre-analysis caught issues (#2, #6) that might have been rationalized away if the evaluator had seen the code first. The subagent formed expectations from the research alone, then found the implementation didn't match.
+- The evaluator correctly distinguished between fixable issues (wrong algorithm, missing feature) and things that were fine (overall architecture, synthesis approach, documentation quality). It didn't try to rewrite the whole thing.
+- The pipeline's own principle — "separate generation from evaluation" — was validated by the fact that it found flaws in its own design that the original author missed.
+
+The full evaluation output is preserved in `.aletheia/evaluation.md` in the repository.
 
 ---
 
